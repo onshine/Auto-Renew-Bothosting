@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, time, random, requests, subprocess,ctypes
+import os, re, sys, time, random, requests, subprocess,ctypes,json
 from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
@@ -366,6 +366,7 @@ def main():
             print(f"⚠️ 获取出口 IP 失败: {e}")
 
         login_ok = False
+        login_api_res = ""
 
         # 账号密码登录（密码不过期，唯一登录方式；整段兜异常，失败只标记 login_ok=False 走统一失败通知）
         if EMAIL and PASSWORD:
@@ -396,10 +397,33 @@ def main():
                 else:
                     print("ℹ️ 未检测到 Turnstile")
                 sb.sleep(1)
-                sb.click('button[type="submit"]') # 点击登录按钮
-                print("🖱️ 提交登录按钮")
-                sb.sleep(6)  # 等待页面加载
-                sb.wait_for_ready_state_complete()
+                ts_token = turnstile_token(sb)
+                print(f"🎫 提交前 Turnstile token 长度: {len(ts_token)}")
+                # 直接在页面上下文调用登录 API，拿到真实返回（而不是盲点提交后猜结果）
+                login_body = {"action": "login", "email": EMAIL, "password": PASSWORD,
+                              "redirect": "/dash/billings", "turnstileToken": ts_token}
+                js(sb, 'window.__diag_login = null; fetch("/api/auth/email", '
+                       '{method: "POST", headers: {"Content-Type": "application/json"}, '
+                       'body: ' + json.dumps(json.dumps(login_body)) + '})'
+                       '.then(r => r.text().then(t => { window.__diag_login = JSON.stringify({status: r.status, body: t.slice(0, 600)}); }))'
+                       '.catch(e => { window.__diag_login = "ERR " + e; }); return "started";')
+                api_res = None
+                for _ in range(15):
+                    sb.sleep(1)
+                    api_res = js(sb, "return window.__diag_login || '';", "")
+                    if api_res:
+                        break
+                print(f"📡 登录接口返回: {api_res}")
+                login_api_res = api_res
+                sb.sleep(2)
+                current_url = sb.get_current_url()
+                print(f"📝 提交后URL: {current_url}")
+
+                if '/login/2fa' in current_url:
+                    print("🔐 账号开启了两步验证(2FA)，脚本无法继续，需要关闭 2FA 或手动处理")
+                    send_telegram_message(format_notification("❌ 登录失败", error="账号开启了两步验证，需要手动关闭 2FA"))
+                    return
+
                 sb.open(f"{BASE_URL}/dash/billings")
                 sb.wait_for_ready_state_complete()
                 sb.sleep(3)
@@ -412,11 +436,15 @@ def main():
                     print("✅ Password 登录成功,当前已到达账单页")
                 else:
                     print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
+                    try:
+                        print("📄 页面文本: " + sb.get_page_text()[-500:].replace("\n", " | "))
+                    except Exception:
+                        pass
             except Exception as e:
                     print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
 
         if not login_ok:
-            send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
+            send_telegram_message(format_notification("❌ 登录失败", error=f"Password 登录失败: {str(login_api_res)[:200]}"))
             return
 
         # 提取当前到期日期
@@ -435,6 +463,8 @@ def main():
         outer_renew_selector = None
         countdown_text = None
         possible_selectors = [
+            'button:contains("Renew now")',
+            'button:contains("Renewal cooldown")',
             'type:button("Renew free plan")',
             'button:contains("Renew free plan")',
             '[class*="btn btn-primary btn-sm"]',
