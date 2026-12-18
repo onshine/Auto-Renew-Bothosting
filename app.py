@@ -297,6 +297,70 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
 def handle_turnstile(sb) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
     return solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8)
+
+# 关闭 Cookie / 隐私同意弹窗（CMP 遮罩会拦截所有点击）
+CONSENT_CLICK_JS = """
+function findConsentButton(root, texts) {
+    var els = root.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]');
+    for (var t = 0; t < texts.length; t++) {
+        for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            var tx = (el.innerText || el.textContent || el.value || '').trim();
+            if (tx === texts[t]) {
+                var r = el.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) return el;
+            }
+        }
+    }
+    return null;
+}
+var texts = %s;
+var el = findConsentButton(document, texts);
+if (el) { el.click(); return el.innerText || el.value || 'clicked'; }
+var all = document.querySelectorAll('*');
+for (var i = 0; i < all.length; i++) {
+    if (all[i].shadowRoot) {
+        var e = findConsentButton(all[i].shadowRoot, texts);
+        if (e) { e.click(); return 'shadow:' + (e.innerText || e.value || 'clicked'); }
+    }
+}
+return '';
+"""
+
+def dismiss_consent(sb, tries=6):
+    texts = json.dumps(["Do not consent", "Reject all", "Reject All", "Only necessary", "Accept all", "Consent"])
+    deadline = time.time() + tries
+    while time.time() < deadline:
+        try:
+            r = js(sb, CONSENT_CLICK_JS % texts, "")
+            if r:
+                print(f"🍪 已关闭 Cookie 同意弹窗: {str(r)[:40]}")
+                sb.sleep(1)
+                return True
+        except Exception:
+            pass
+        try:
+            frames = sb.driver.find_elements("tag name", "iframe")
+            for f in frames[:10]:
+                try:
+                    sb.driver.switch_to.frame(f)
+                    r2 = js(sb, CONSENT_CLICK_JS % texts, "")
+                    if r2:
+                        sb.driver.switch_to.default_content()
+                        print(f"🍪 已关闭 iframe 内 Cookie 同意弹窗: {str(r2)[:40]}")
+                        sb.sleep(1)
+                        return True
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        sb.driver.switch_to.default_content()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        time.sleep(1)
+    return False
     
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
@@ -396,6 +460,7 @@ def main():
                 sb.open(f"{BASE_URL}/login")
                 sb.wait_for_ready_state_complete()
                 sb.sleep(3)
+                dismiss_consent(sb, tries=3)
                 sb.click('button[type="submit"]') # 点击 Continue with email 按钮
                 sb.sleep(12)  # 等待页面加载
                 print(f"📧 填写邮箱...")
@@ -447,6 +512,7 @@ def main():
                 sb.open(f"{BASE_URL}/dash/billings")
                 sb.wait_for_ready_state_complete()
                 sb.sleep(3)
+                dismiss_consent(sb, tries=5)
                 current_url = sb.get_current_url()
                 current_title = sb.get_title()
                 print(f"📝 当前URL: {current_url}, Title: {current_title}")
@@ -514,12 +580,14 @@ def main():
                 sb.sleep(2)
                 sb.click(outer_renew_selector)
                 sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
+                dismiss_consent(sb, tries=3)
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
                 return
 
             # 处理弹窗中的 Turnstile
+            dismiss_consent(sb, tries=3)
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
             if wait_turnstile_present(sb):
                 turnstile_passed = handle_turnstile(sb)
