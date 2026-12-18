@@ -141,8 +141,11 @@ function boxFromTokenInput() {
 }
 var hit = findWidget(document) || boxFromTokenInput();
 if (!hit) return null;
+try { hit.scrollIntoView({block: 'center', inline: 'center'}); } catch (e) {}
 var hr = hit.getBoundingClientRect();
-return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2),
+        x: Math.round(hr.x), y: Math.round(hr.y), w: Math.round(hr.width), h: Math.round(hr.height),
+        vw: window.innerWidth, vh: window.innerHeight};
 """
 
 # Turnstile 脚本异步渲染，轮询等待组件出现
@@ -201,15 +204,34 @@ def turnstile_token(sb) -> str:
     token = js(sb, TURNSTILE_TOKEN_JS, "")
     return token if isinstance(token, str) else ""
 
-def _click_turnstile(sb, locate_timeout=10) -> bool:
+def _turnstile_coords(sb, locate_timeout=10, errors=None):
     coords = None
-    errors = []
     deadline = time.time() + locate_timeout
     while time.time() < deadline:
         coords = js(sb, TS_COORDS_JS, None, errors)
         if coords:
             break
         time.sleep(1)
+    if coords:
+        print(f"🧭 Turnstile 位置: x={coords.get('x')} y={coords.get('y')} w={coords.get('w')} h={coords.get('h')} "
+              f"viewport={coords.get('vw')}x{coords.get('vh')} 点击点=({coords.get('cx')},{coords.get('cy')})")
+    return coords
+
+def _click_turnstile_cdp(sb, coords) -> bool:
+    try:
+        if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
+            cx, cy = int(coords["cx"]), int(coords["cy"])
+            print(f"🖱️ CDP 点击 Turnstile ({cx}, {cy})")
+            sb.cdp.gui_click_x_y(cx, cy)
+            time.sleep(3)
+            return True
+    except Exception as e:
+        print(f"⚠️ CDP 点击失败: {e}")
+    return False
+
+def _click_turnstile(sb, locate_timeout=10) -> bool:
+    errors = []
+    coords = _turnstile_coords(sb, locate_timeout, errors)
     if not coords:
         print("⚠️ 无法定位 Turnstile 坐标, 打印现场诊断:")
         diag_turnstile_dom(sb, errors)
@@ -231,18 +253,16 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         print(f"⚠️ 底层点击失败: {e}")
         return False
 
-def click_turnstile(sb) -> bool:
+def click_turnstile(sb, prefer_cdp=False) -> bool:
+    if prefer_cdp:
+        coords = _turnstile_coords(sb)
+        if coords and _click_turnstile_cdp(sb, coords):
+            return True
     if _click_turnstile(sb):
         return True
     coords = js(sb, TS_COORDS_JS)
-    if coords:
-        try:
-            if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
-                print(f"🖱️ 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
-                sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
-                return True
-        except Exception as e:
-            print(f"⚠️ 坐标点击失败: {e}")
+    if coords and _click_turnstile_cdp(sb, coords):
+        return True
     try:
         if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
             print("🖱️ 兜底调用cdp点击 ...")
@@ -267,7 +287,7 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
         if time.time() >= next_click:
             clicks += 1
             print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
-            click_turnstile(sb)
+            click_turnstile(sb, prefer_cdp=(clicks == 1))
             next_click = time.time() + 10 + random.uniform(0, 3)
         time.sleep(2)
     ok = bool(turnstile_token(sb))
@@ -516,7 +536,13 @@ def main():
                 print("ℹ️ 未检测到 Turnstile")
 
             if not turnstile_passed:
-                print("❌ Turnstile 验证最终未通过，脚本退出")
+                print("❌ Turnstile 验证最终未通过，保存截图并退出")
+                try:
+                    sb.save_screenshot("/tmp/turnstile_failed.png")
+                    print("📸 截图已保存 /tmp/turnstile_failed.png")
+                except Exception as e:
+                    print(f"⚠️ 截图失败: {e}")
+                diag_turnstile_dom(sb)
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
                 return
 
